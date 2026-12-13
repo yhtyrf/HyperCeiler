@@ -43,9 +43,11 @@ object StateFlowHelper {
 
     private val READONLY_STATE_FLOW_CONSTRUCTOR by lazy {
         if (isMoreAndroidVersion(36)) {
-            READONLY_STATE_FLOW.getConstructor(MUTABLE_STATE_FLOW)
+            runCatching { READONLY_STATE_FLOW.getConstructor(MUTABLE_STATE_FLOW) }.getOrNull()
+                ?: READONLY_STATE_FLOW.getConstructor(STATE_FLOW)
         } else {
-            READONLY_STATE_FLOW.getConstructor(STATE_FLOW)
+            runCatching { READONLY_STATE_FLOW.getConstructor(STATE_FLOW) }.getOrNull()
+                ?: READONLY_STATE_FLOW.getConstructor(MUTABLE_STATE_FLOW)
         }
     }
 
@@ -67,16 +69,39 @@ object StateFlowHelper {
             "ReadonlyStateFlow" -> {
                 if (isMoreAndroidVersion(36)) {
                     // OS4: 字段名为 $$delegate_0，声明类型为 StateFlow 接口，
-                    // 按精确类型 MutableStateFlow 找不到，需先按字段名取
+                    // 按精确类型 MutableStateFlow 找不到，需先按字段名取，再兜底扫描实际字段
                     runCatching { stateFlow.getObjectField("$\$delegate_0") }.getOrNull()
-                        ?: stateFlow.getFirstFieldByExactType(MUTABLE_STATE_FLOW)
+                        ?: runCatching { stateFlow.getFirstFieldByExactType(MUTABLE_STATE_FLOW) }.getOrNull()
+                        ?: runCatching { stateFlow.getFirstFieldByExactType(STATE_FLOW) }.getOrNull()
+                        ?: findBackingStateFlowField(stateFlow)
                 } else {
-                    stateFlow.getFirstFieldByExactType(STATE_FLOW)
+                    runCatching { stateFlow.getFirstFieldByExactType(STATE_FLOW) }.getOrNull()
+                        ?: findBackingStateFlowField(stateFlow)
                 }
             }
             "StateFlowImpl" -> stateFlow
             else -> null
         }?.callMethod("setValue", value)
+    }
+
+    private fun findBackingStateFlowField(stateFlow: Any): Any? {
+        var cur: Class<*>? = stateFlow.javaClass
+        while (cur != null && cur != Any::class.java) {
+            for (field in cur.declaredFields) {
+                try {
+                    field.isAccessible = true
+                    val candidate = field.get(stateFlow) ?: continue
+                    if (candidate !== stateFlow &&
+                        (candidate.javaClass.simpleName == "StateFlowImpl" || MUTABLE_STATE_FLOW.isInstance(candidate))
+                    ) {
+                        return candidate
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            cur = cur.superclass
+        }
+        return null
     }
 
     @JvmStatic

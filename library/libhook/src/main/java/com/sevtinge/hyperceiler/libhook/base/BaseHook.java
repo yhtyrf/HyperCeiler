@@ -263,10 +263,11 @@ public abstract class BaseHook {
 
                 @Override
                 public void after(HookParam param) {
-                    Context context = (Context) param.getArgs()[0];
-                    EzXposed.initAppContext(context, false);
+                    Context baseContext = (Context) param.getArgs()[0];
+                    Context appContext = param.getThisObject() instanceof Context c ? c : baseContext;
+                    EzXposed.initAppContext(appContext, true);
                     for (ApplicationHook hook : APPLICATION_HOOKS) {
-                        hook.onApplicationAttachAfter(context);
+                        hook.onApplicationAttachAfter(appContext);
                     }
                 }
             });

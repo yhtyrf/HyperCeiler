@@ -27,6 +27,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.telephony.SubscriptionManager
+import android.view.View
 import androidx.annotation.RequiresPermission
 import com.sevtinge.hyperceiler.common.log.XposedLog
 import com.sevtinge.hyperceiler.common.utils.PrefsBridge
@@ -34,6 +35,7 @@ import com.sevtinge.hyperceiler.libhook.base.BaseHook
 import com.sevtinge.hyperceiler.libhook.utils.api.DeviceHelper.System.isMoreAndroidVersion
 import com.sevtinge.hyperceiler.libhook.utils.api.DeviceHelper.System.isMoreHyperOSVersion
 import com.sevtinge.hyperceiler.libhook.utils.api.DeviceHelper.System.isMoreSmallVersion
+import com.sevtinge.hyperceiler.libhook.utils.hookapi.StateFlowHelper.getStateFlowValue
 import com.sevtinge.hyperceiler.libhook.utils.hookapi.StateFlowHelper.newReadonlyStateFlow
 import com.sevtinge.hyperceiler.libhook.utils.hookapi.StateFlowHelper.newStateFlow
 import com.sevtinge.hyperceiler.libhook.utils.hookapi.StateFlowHelper.setStateFlowValue
@@ -52,9 +54,10 @@ import io.github.lingqiqi5211.ezhooktool.core.callMethodAs
 import io.github.lingqiqi5211.ezhooktool.core.findMethod
 import io.github.lingqiqi5211.ezhooktool.core.loadClass
 import io.github.lingqiqi5211.ezhooktool.xposed.EzXposed
-import io.github.lingqiqi5211.ezhooktool.xposed.dsl.createAfterHook
 import io.github.lingqiqi5211.ezhooktool.xposed.dsl.createHook
+import io.github.lingqiqi5211.ezhooktool.xposed.dsl.createInterceptHook
 import io.github.lingqiqi5211.ezhooktool.xposed.dsl.getAdditionalInstanceFieldAs
+import io.github.lingqiqi5211.ezhooktool.xposed.dsl.getObjectField
 import io.github.lingqiqi5211.ezhooktool.xposed.dsl.getObjectFieldAs
 import io.github.lingqiqi5211.ezhooktool.xposed.dsl.hookAllConstructors
 import io.github.lingqiqi5211.ezhooktool.xposed.dsl.setAdditionalInstanceField
@@ -69,6 +72,7 @@ class MobilePublicHookV : BaseHook() {
     }
 
     private val visibilityFlows = ConcurrentHashMap<Int, Any>()
+    private val visibilityPairFlags = ConcurrentHashMap<Int, Boolean>()
 
     @Volatile
     private var broadcastRegistered = false
@@ -104,21 +108,27 @@ class MobilePublicHookV : BaseHook() {
             }.onFailure { XposedLog.w(TAG, lpparam.packageName, "Mobile activity visibility unavailable: ${it.message}") }
         }
         miuiMobileIconBinder.findMethod { name("bind") }
-            .createAfterHook { param ->
-                val vmImpl = param.args[2] ?: return@createAfterHook
-                val subId = runCatching {
-                    vmImpl.getObjectFieldAs<Any>("iconInteractor")
-                        .getObjectFieldAs<Int>("subId")
-                }.getOrNull() ?: runCatching {
-                    param.args[1]?.getObjectFieldAs<Any>("commonImpl")
-                        ?.callMethodAs<Int>("getSubscriptionId")
-                }.getOrNull() ?: return@createAfterHook
-                // bind 会对同一 VM 多次调用，已替换过则跳过，避免旧视图收集的 flow 失效
-                if (vmImpl.getAdditionalInstanceFieldAs<Boolean?>("visibilityReplaced") == true) {
-                    return@createAfterHook
+            .createInterceptHook { chain ->
+                runCatching {
+                    val vmImpl = chain.args.getOrNull(2)
+                    if (vmImpl != null && vmImpl.getAdditionalInstanceFieldAs<Boolean?>("visibilityReplaced") != true) {
+                        val subId = runCatching {
+                            vmImpl.getObjectFieldAs<Any>("iconInteractor")
+                                .getObjectFieldAs<Int>("subId")
+                        }.getOrNull() ?: runCatching {
+                            chain.args.getOrNull(1)?.getObjectFieldAs<Any>("commonImpl")
+                                ?.callMethodAs<Int>("getSubscriptionId")
+                        }.getOrNull()
+                        if (subId != null) {
+                            vmImpl.setAdditionalInstanceField("visibilityReplaced", true)
+                            val fallbackCtx = (chain.args.getOrNull(0) as? View)?.context?.applicationContext
+                            applyVisibility(vmImpl, subId, vmImpl, fallbackCtx)
+                        }
+                    }
+                }.onFailure {
+                    XposedLog.e(TAG, lpparam.packageName, "OS4 pre-bind visibility failed", it)
                 }
-                vmImpl.setAdditionalInstanceField("visibilityReplaced", true)
-                applyVisibility(vmImpl, subId, vmImpl)
+                chain.proceed()
             }
     }
 
@@ -129,37 +139,45 @@ class MobilePublicHookV : BaseHook() {
                 val cellularIcon = param.thisObject
                 val mobileIconInteractor = param.args[2] ?: return@after
                 val subId = mobileIconInteractor.getObjectFieldAs<Int>("subId")
-                applyVisibility(cellularIcon, subId, param.thisObject)
+                applyVisibility(cellularIcon, subId, param.thisObject, null)
             }
         }
     }
 
     @RequiresPermission(allOf = [Manifest.permission.ACCESS_NETWORK_STATE, Manifest.permission.READ_PHONE_STATE])
-    private fun applyVisibility(cellularIcon: Any, subId: Int, thisObject: Any) {
-        val isVisible = createVisibilityFlow()
+    private fun applyVisibility(
+        cellularIcon: Any,
+        subId: Int,
+        thisObject: Any,
+        contextFallback: Context?
+    ) {
+        val usePair = detectPairFlow(cellularIcon)
+        val receiverContext = EzXposed.getAppContextOrNull() ?: contextFallback
 
         when {
             // 信号显示逻辑
             signalShowMode >= 1 -> {
+                val shouldShow = computeVisibility(subId)
+                val isVisible = createVisibilityFlow(shouldShow, usePair)
                 cellularIcon.setObjectField("isVisible", isVisible)
-                trackVisibilityFlow(subId, isVisible)
-                refreshVisibility(subId, isVisible)
-                registerReceiver(EzXposed.appContext)
+                trackVisibilityFlow(subId, isVisible, usePair)
+                receiverContext?.let(::registerReceiver)
             }
             // 双排信号（signalShowMode == 0 且未隐藏卡）
             isEnableDouble && !(card1 || card2) -> {
-                cellularIcon.setObjectField("isVisible", isVisible)
-                trackVisibilityFlow(subId, isVisible)
                 val slotIndex = SubscriptionManager.getSlotIndex(subId)
                 val shouldShow = !MobileViewHelper.isAirplaneModeOn() &&
-                    (MobileViewHelper.isSingleSimMode() || slotIndex == 0)
-                updateVisibility(isVisible, shouldShow)
-                registerReceiver(EzXposed.appContext)
+                    (MobileViewHelper.isSingleSimMode() || slotIndex <= 0)
+                val isVisible = createVisibilityFlow(shouldShow, usePair)
+                cellularIcon.setObjectField("isVisible", isVisible)
+                trackVisibilityFlow(subId, isVisible, usePair)
+                receiverContext?.let(::registerReceiver)
             }
             // 隐藏指定卡
             else -> {
                 val slotIndex = SubscriptionManager.getSlotIndex(subId)
                 if ((card1 && slotIndex == 0) || (card2 && slotIndex == 1)) {
+                    val isVisible = createVisibilityFlow(false, usePair)
                     cellularIcon.setObjectField("isVisible", isVisible)
                 }
             }
@@ -187,8 +205,9 @@ class MobilePublicHookV : BaseHook() {
     }
 
     // ==================== Flow 工具 ====================
-    private fun trackVisibilityFlow(subId: Int, flow: Any) {
+    private fun trackVisibilityFlow(subId: Int, flow: Any, usePair: Boolean) {
         visibilityFlows[subId] = flow
+        visibilityPairFlags[subId] = usePair
         // ReadonlyStateFlow 由 SystemUI 的 kotlinx.coroutines classloader 创建；只有它不是
         // 模块对象时才跨 generation 保存。这样既能让现有 ViewModel 继续接收更新，也不会把
         // 模块 classloader / lambda 带进 SavedInstanceState。
@@ -216,6 +235,10 @@ class MobilePublicHookV : BaseHook() {
                 ?: return@forEach
             if (flow.javaClass.classLoader !== javaClass.classLoader) {
                 visibilityFlows[subId] = flow
+                val currentVal = runCatching { getStateFlowValue(flow) }.getOrNull()
+                if (currentVal != null) {
+                    visibilityPairFlags[subId] = currentVal.javaClass.name == "kotlin.Pair"
+                }
             }
         }
         if (visibilityFlows.isEmpty()) {
@@ -229,6 +252,15 @@ class MobilePublicHookV : BaseHook() {
         return isMoreAndroidVersion(36) || isMoreHyperOSVersion(3f)
     }
 
+    private fun detectPairFlow(cellularIcon: Any): Boolean {
+        val original = runCatching { cellularIcon.getObjectField("isVisible") }.getOrNull()
+        val currentVal = runCatching { getStateFlowValue(original) }.getOrNull()
+        if (currentVal != null) {
+            return currentVal.javaClass.name == "kotlin.Pair"
+        }
+        return needPairFlow()
+    }
+
     private fun newPair(value: Boolean): Any {
         val ctor = pairCtor ?: loadClass("kotlin.Pair")
             .getConstructor(Object::class.java, Object::class.java)
@@ -236,16 +268,17 @@ class MobilePublicHookV : BaseHook() {
         return ctor.newInstance(value, value)
     }
 
-    private fun createVisibilityFlow(): Any {
-        return if (needPairFlow()) {
-            newReadonlyStateFlow(newPair(false))
+    private fun createVisibilityFlow(initialShow: Boolean, usePair: Boolean): Any {
+        return if (usePair) {
+            newReadonlyStateFlow(newPair(initialShow))
         } else {
-            newReadonlyStateFlow(false)
+            newReadonlyStateFlow(initialShow)
         }
     }
 
-    private fun updateVisibility(isVisible: Any, shouldShow: Boolean) {
-        if (needPairFlow()) {
+    private fun updateVisibility(subId: Int, isVisible: Any, shouldShow: Boolean) {
+        val usePair = visibilityPairFlags[subId] ?: needPairFlow()
+        if (usePair) {
             setStateFlowValue(isVisible, newPair(shouldShow))
         } else {
             setStateFlowValue(isVisible, shouldShow)
@@ -311,18 +344,17 @@ class MobilePublicHookV : BaseHook() {
 
     // ==================== 统一可见性刷新 ====================
     @RequiresPermission(allOf = [Manifest.permission.ACCESS_NETWORK_STATE, Manifest.permission.READ_PHONE_STATE])
-    private fun refreshVisibility(subId: Int, isVisible: Any) {
+    private fun computeVisibility(subId: Int): Boolean {
         val isAirplane = MobileViewHelper.isAirplaneModeOn()
         val defaultDataSubId = SubscriptionManager.getDefaultDataSubscriptionId()
         val slotIndex = SubscriptionManager.getSlotIndex(subId)
 
-        val shouldShow = when (signalShowMode) {
+        return when (signalShowMode) {
             1 -> !isAirplane && !isWifiConnected()
             2 -> !isAirplane && subId == defaultDataSubId && isMobileDataConnected()
             3 -> !isAirplane && subId == defaultDataSubId
-            else -> !isAirplane && (MobileViewHelper.isSingleSimMode() || slotIndex == 0)
+            else -> !isAirplane && (MobileViewHelper.isSingleSimMode() || slotIndex <= 0)
         }
-        updateVisibility(isVisible, shouldShow)
     }
 
     @RequiresPermission(allOf = [Manifest.permission.ACCESS_NETWORK_STATE, Manifest.permission.READ_PHONE_STATE])
@@ -332,17 +364,18 @@ class MobilePublicHookV : BaseHook() {
         val defaultDataSubId = SubscriptionManager.getDefaultDataSubscriptionId()
 
         visibilityFlows.forEach { (subId, isVisible) ->
+            val slotIndex = SubscriptionManager.getSlotIndex(subId)
             val shouldShow = if (signalShowMode >= 1) {
                 when (signalShowMode) {
                     1 -> !isAirplane && !isWifiConnected()
                     2 -> !isAirplane && subId == defaultDataSubId && isMobileDataConnected()
                     3 -> !isAirplane && subId == defaultDataSubId
-                    else -> !isAirplane && (isSingleSim || SubscriptionManager.getSlotIndex(subId) == 0)
+                    else -> !isAirplane && (isSingleSim || slotIndex <= 0)
                 }
             } else {
-                !isAirplane && (isSingleSim || SubscriptionManager.getSlotIndex(subId) == 0)
+                !isAirplane && (isSingleSim || slotIndex <= 0)
             }
-            updateVisibility(isVisible, shouldShow)
+            updateVisibility(subId, isVisible, shouldShow)
         }
     }
 
