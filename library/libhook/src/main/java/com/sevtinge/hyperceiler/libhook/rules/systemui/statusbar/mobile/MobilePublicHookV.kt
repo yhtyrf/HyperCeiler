@@ -152,7 +152,7 @@ class MobilePublicHookV : BaseHook() {
         contextFallback: Context?
     ) {
         val usePair = detectPairFlow(cellularIcon)
-        val receiverContext = EzXposed.getAppContextOrNull() ?: contextFallback
+        val receiverContext = runCatching { EzXposed.appContext }.getOrNull() ?: contextFallback
 
         when {
             // 信号显示逻辑

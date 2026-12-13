@@ -368,8 +368,8 @@ class DualRowSignalHookV : MobileSignalHook() {
         }
         if (controllerCount > 0) return controllerCount
         val smCount = runCatching {
-            EzXposed.getAppContextOrNull()
-                ?.getSystemService(SubscriptionManager::class.java)
+            EzXposed.appContext
+                .getSystemService(SubscriptionManager::class.java)
                 ?.activeSubscriptionInfoCount ?: 0
         }.getOrDefault(0)
         return maxOf(smCount, simSignalLevels.size)
